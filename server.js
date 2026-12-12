@@ -61,6 +61,7 @@ const YT_DLP_HEADER_VALUES = [
 ];
 
 app.use(cors());
+app.use(express.json({ limit: "1mb" }));
 
 let vite = null;
 
@@ -97,6 +98,225 @@ if (!useViteDevServer) {
 }
 
 const API_KEY = process.env.YOUTUBE_API_KEY;
+const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434";
+const OLLAMA_THEME_MODEL = process.env.OLLAMA_THEME_MODEL?.trim() || process.env.OLLAMA_MODEL?.trim() || "";
+const THEME_SWATCHES = [
+  { name: "Royal Blue", keywords: ["royal blue", "royalblue", "cobalt blue", "deep blue"], background: "#4169e1", accent: "#9db4ff" },
+  { name: "Emerald", keywords: ["emerald", "jewel green", "forest green"], background: "#50c878", accent: "#a8f0ba" },
+  { name: "Midnight Blue", keywords: ["midnight blue", "navy", "deep navy"], background: "#191970", accent: "#8aa0ff" },
+  { name: "Sky", keywords: ["sky", "sky blue", "soft blue"], background: "#87ceeb", accent: "#d6f2ff" },
+  { name: "Orchid", keywords: ["orchid", "violet orchid"], background: "#da70d6", accent: "#f2c4ef" },
+  { name: "Coral", keywords: ["coral", "warm coral"], background: "#ff7f50", accent: "#ffd0bf" },
+  { name: "Amber", keywords: ["amber", "gold", "golden"], background: "#ffbf00", accent: "#ffe6a0" },
+  { name: "Sunset", keywords: ["sunset", "sunrise", "pink orange"], background: "#ff7f7f", accent: "#ffc2c2" },
+  { name: "Rose", keywords: ["rose", "pink", "magenta"], background: "#f472b6", accent: "#ffd1e7" },
+];
+
+function clampByte(value) {
+  return Math.max(0, Math.min(255, Number(value) || 0));
+}
+
+function parseHexColor(value = "") {
+  const match = String(value).trim().match(/^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
+  if (!match) {
+    return null;
+  }
+
+  const hex = match[1].length === 3
+    ? match[1].split("").map((char) => `${char}${char}`).join("")
+    : match[1];
+
+  return `#${hex.toLowerCase()}`;
+}
+
+function hexToRgb(hex) {
+  const normalized = parseHexColor(hex);
+  if (!normalized) {
+    return null;
+  }
+
+  return {
+    r: Number.parseInt(normalized.slice(1, 3), 16),
+    g: Number.parseInt(normalized.slice(3, 5), 16),
+    b: Number.parseInt(normalized.slice(5, 7), 16),
+  };
+}
+
+function rgbToHex(r, g, b) {
+  return `#${[r, g, b]
+    .map((part) => clampByte(part).toString(16).padStart(2, "0"))
+    .join("")}`;
+}
+
+function mixHexColors(baseHex, mixHex, ratio = 0.5) {
+  const base = hexToRgb(baseHex);
+  const mix = hexToRgb(mixHex);
+  if (!base || !mix) {
+    return parseHexColor(baseHex) || baseHex;
+  }
+
+  const weight = Math.max(0, Math.min(1, Number(ratio)));
+  return rgbToHex(
+    Math.round(base.r * (1 - weight) + mix.r * weight),
+    Math.round(base.g * (1 - weight) + mix.g * weight),
+    Math.round(base.b * (1 - weight) + mix.b * weight),
+  );
+}
+
+function normalizeThemePrompt(input = "") {
+  return String(input)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9#]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function resolveThemeFallback(prompt = "") {
+  const normalized = normalizeThemePrompt(prompt);
+  const directHex = parseHexColor(prompt);
+  if (directHex) {
+    return {
+      source: "fallback",
+      name: directHex,
+      background: directHex,
+      accent: mixHexColors(directHex, "#ffffff", 0.42),
+    };
+  }
+
+  const swatch = THEME_SWATCHES.find((item) =>
+    item.keywords.some((keyword) => normalized.includes(keyword)),
+  ) || THEME_SWATCHES[0];
+
+  const wantsDark = /\b(dark|deep|midnight|night|shadow|rich|bold)\b/.test(normalized);
+  const wantsLight = /\b(light|soft|pastel|pale|airy|bright)\b/.test(normalized);
+  const wantsVibrant = /\b(vivid|neon|electric|saturated|glow)\b/.test(normalized);
+
+  const background = wantsLight
+    ? mixHexColors(swatch.background, "#ffffff", 0.22)
+    : wantsDark
+      ? mixHexColors(swatch.background, "#050708", 0.14)
+      : swatch.background;
+
+  const accent = wantsVibrant
+    ? mixHexColors(swatch.accent, "#ffffff", 0.1)
+    : wantsLight
+      ? mixHexColors(swatch.accent, "#ffffff", 0.25)
+      : mixHexColors(background, "#ffffff", 0.38);
+
+  return {
+    source: "fallback",
+    name: swatch.name,
+    background,
+    accent,
+  };
+}
+
+function parseThemeResponse(rawText = "") {
+  const text = String(rawText || "").trim();
+  if (!text) {
+    return null;
+  }
+
+  const jsonText = text.match(/\{[\s\S]*\}/)?.[0] || text;
+  try {
+    const parsed = JSON.parse(jsonText);
+    if (parsed && typeof parsed === "object") {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+async function resolveThemeWithOllama(prompt = "") {
+  const model = OLLAMA_THEME_MODEL || await (async () => {
+    try {
+      const response = await fetch(`${OLLAMA_BASE_URL}/api/tags`);
+      if (!response.ok) {
+        return "";
+      }
+
+      const payload = await response.json();
+      return payload?.models?.[0]?.name || "";
+    } catch {
+      return "";
+    }
+  })();
+
+  if (!model) {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4000);
+
+  try {
+    const response = await fetch(`${OLLAMA_BASE_URL}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        stream: false,
+        format: "json",
+        options: { temperature: 0.2 },
+        messages: [
+          {
+            role: "system",
+            content:
+              "You turn a user's color or theme request into JSON only. Return keys: name, background, accent. Background and accent must be valid hex colors like #4169e1. Use background for the main page surface and accent for highlights. Prefer a dark, usable UI theme. Do not include markdown.",
+          },
+          {
+            role: "user",
+            content: `Request: ${prompt}`,
+          },
+        ],
+      }),
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    const payload = await response.json();
+    const content = payload?.message?.content || payload?.response || "";
+    const parsed = parseThemeResponse(content);
+    if (!parsed) {
+      return null;
+    }
+
+    const background = parseHexColor(parsed.background) || null;
+    const accent = parseHexColor(parsed.accent) || null;
+
+    if (!background && !accent) {
+      return null;
+    }
+
+    return {
+      source: "ollama",
+      name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : "Custom theme",
+      background: background || resolveThemeFallback(prompt).background,
+      accent: accent || resolveThemeFallback(prompt).accent,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function resolveThemePrompt(prompt = "") {
+  const input = String(prompt || "").trim();
+  if (!input) {
+    throw new Error("Theme prompt required");
+  }
+
+  const ollamaTheme = await resolveThemeWithOllama(input);
+  return ollamaTheme || resolveThemeFallback(input);
+}
 
 function firstArrayValue(value) {
   return Array.isArray(value) ? value[0] : value;
@@ -568,6 +788,23 @@ app.get("/video-info", async (req, res) => {
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, service: "local-downloader" });
+});
+
+app.post("/api/theme/resolve", async (req, res) => {
+  const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+
+  if (!prompt) {
+    return res.status(400).json({ error: "Theme prompt required" });
+  }
+
+  try {
+    const theme = await resolveThemePrompt(prompt);
+    return res.json(theme);
+  } catch (error) {
+    return res.status(500).json({
+      error: error instanceof Error ? error.message : "Failed to resolve theme",
+    });
+  }
 });
 
 app.get("/api/suggest", async (req, res) => {

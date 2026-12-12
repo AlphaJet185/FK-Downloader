@@ -67,6 +67,7 @@ const elements = {
 
 let suggestTimer = null;
 let previewLoadTimer = null;
+let backgroundColorTimer = null;
 const SEARCH_BUTTON_LABEL = "Search";
 const SEARCH_MORE_LABEL = "Search more";
 const SEARCH_PAGE_SIZE = 30;
@@ -77,6 +78,18 @@ const BACKGROUND_STORAGE_KEY = "fk-downloader-background";
 const DEFAULT_BACKGROUND = "#071816";
 const DEFAULT_THEME = "rose";
 const THEME_CHOICES = ["rose", "coral", "orchid", "violet", "sky", "cobalt", "amber", "sunset"];
+const BACKGROUND_NAME_ALIASES = {
+  royalblue: "royalblue",
+  emerald: "#50c878",
+  midnightblue: "midnightblue",
+  skyblue: "skyblue",
+  cobalt: "#0047ab",
+  orchid: "orchid",
+  coral: "coral",
+  rose: "hotpink",
+  amber: "#ffbf00",
+  sunset: "#ff7f50",
+};
 
 function normalizeHexColor(value) {
   const hex = String(value || "").trim().replace(/^#/, "");
@@ -107,7 +120,7 @@ function hexToRgba(hex, alpha) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-function resolveCssColor(value) {
+function resolveCssColorLiteral(value) {
   const probe = document.createElement("span");
   probe.style.color = "";
   probe.style.color = String(value || "").trim();
@@ -120,6 +133,26 @@ function resolveCssColor(value) {
   const resolved = getComputedStyle(probe).color;
   probe.remove();
   return resolved || "";
+}
+
+function resolveCssColor(value) {
+  const normalizedKey = String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "");
+  if (BACKGROUND_NAME_ALIASES[normalizedKey]) {
+    return resolveCssColorLiteral(BACKGROUND_NAME_ALIASES[normalizedKey]);
+  }
+
+  return resolveCssColorLiteral(value);
+}
+
+function isDirectColorSyntax(value) {
+  const input = String(value || "").trim();
+  return (
+    /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(input) ||
+    /^(rgb|rgba|hsl|hsla|oklab|oklch|lab|lch|color)\(/i.test(input)
+  );
 }
 
 function buttonLoadingMarkup(label) {
@@ -197,12 +230,87 @@ function applyBackgroundColor(value) {
   return true;
 }
 
+function applyResolvedTheme(theme, originalInput = "") {
+  const background = typeof theme?.background === "string" ? theme.background.trim() : "";
+  const accent = typeof theme?.accent === "string" ? theme.accent.trim() : "";
+  const displayName = typeof theme?.name === "string" ? theme.name.trim() : "";
+
+  if (background) {
+    applyBackgroundColor(background);
+  }
+
+  if (accent) {
+    setCustomAccent(accent);
+  }
+
+  if (elements.backgroundColorInput) {
+    elements.backgroundColorInput.value = displayName || originalInput;
+  }
+}
+
+async function resolveThemePrompt(prompt, { silent = false } = {}) {
+  const input = String(prompt || "").trim();
+  if (!input) {
+    return false;
+  }
+
+  if (!silent) {
+    setStatus("Interpreting theme request...", "muted");
+  }
+
+  try {
+    const response = await fetch("/api/theme/resolve", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ prompt: input }),
+    });
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload?.error || "Theme resolver failed.");
+    }
+
+    applyResolvedTheme(payload, input);
+
+    if (!silent) {
+      const source = payload.source === "ollama" ? "AI" : "local";
+      setStatus(`${payload.name || "Theme"} applied via ${source} resolver.`, "success");
+    }
+
+    return true;
+  } catch {
+    if (isDirectColorSyntax(input) || resolveCssColor(input)) {
+      const applied = applyBackgroundColor(input);
+      if (applied) {
+        if (!silent) {
+          setStatus("Theme applied.", "success");
+        }
+        return true;
+      }
+    }
+
+    if (!silent) {
+      setStatus("Theme resolver is unavailable. Try a color name like Royal Blue.", "error");
+    }
+    return false;
+  }
+}
+
+function scheduleBackgroundColorApply(value) {
+  clearTimeout(backgroundColorTimer);
+  backgroundColorTimer = window.setTimeout(() => {
+    void resolveThemePrompt(value, { silent: true });
+  }, 420);
+}
+
 function resetBackgroundColor() {
   localStorage.removeItem(BACKGROUND_STORAGE_KEY);
   document.body.style.removeProperty("--bg");
   document.body.style.removeProperty("--border");
   document.body.style.removeProperty("--surface");
   document.body.style.removeProperty("--surface-2");
+  clearCustomAccent();
   const themeColor = document.querySelector('meta[name="theme-color"]');
   if (themeColor) {
     themeColor.setAttribute("content", DEFAULT_BACKGROUND);
@@ -867,11 +975,7 @@ document.querySelectorAll("[data-theme-choice]").forEach((button) => {
 
 elements.backgroundColorApply?.addEventListener("click", () => {
   const value = elements.backgroundColorInput?.value || "";
-  if (!applyBackgroundColor(value)) {
-    setStatus("Enter a valid CSS color, hex, or rgb value.", "error");
-  } else {
-    setStatus("Background updated.", "success");
-  }
+  void resolveThemePrompt(value);
 });
 
 elements.backgroundColorReset?.addEventListener("click", () => {
@@ -884,6 +988,11 @@ elements.backgroundColorInput?.addEventListener("keydown", (event) => {
     event.preventDefault();
     elements.backgroundColorApply?.click();
   }
+});
+
+elements.backgroundColorInput?.addEventListener("input", () => {
+  const value = elements.backgroundColorInput.value;
+  scheduleBackgroundColorApply(value);
 });
 
 elements.customAccentInput?.addEventListener("input", () => {

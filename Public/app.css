@@ -104,11 +104,6 @@ body.settings-open {
   color: var(--text);
 }
 
-body.settings-open .topbar,
-body.settings-open .content {
-  display: none;
-}
-
 h1,
 h2,
 h3 {
@@ -134,8 +129,17 @@ input {
 }
 
 body.settings-open .settings-panel {
-  max-width: 1240px;
-  margin-top: 0;
+  position: fixed;
+  inset: 18px 18px 18px auto;
+  z-index: 40;
+  width: min(760px, calc(100vw - 36px));
+  max-width: none;
+  margin: 0;
+  overflow: auto;
+}
+
+body.settings-open .settings-card {
+  min-height: calc(100vh - 36px);
 }
 
 .settings-header,
